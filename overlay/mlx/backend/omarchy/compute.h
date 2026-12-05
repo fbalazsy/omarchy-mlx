@@ -2128,6 +2128,7 @@ enum class ComputeKernel : uint16_t {
   // (shaders/fast_rope_norm_sg128_bf16.comp, 128 threads = 4 subgroups, head_dim == 128,
   // amortizes cos/sin across heads at time >= 16).
   FastRopeNormSg128BF16,
+  DequantQ4BF16T,
   Count,
 };
 
