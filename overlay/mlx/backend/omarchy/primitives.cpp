@@ -21409,6 +21409,36 @@ void RMSNorm::eval_gpu(
           !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
         params.flags |= 1u;
       }
+    } else if (out.dtype() == bfloat16) {
+      // Vectorized uvec4 subgroup-reduced bf16 RMSNorm for prefill row counts
+      // (>64 rows where apple_norm_enabled falls back to scalar FastRmsNormBF16):
+      // default on G16S; MLX_OMARCHY_NORM_BF16_VEC4=0/1 overrides on any part.
+      const char* bf16_vec4_env = omarchy::env_str("MLX_OMARCHY_NORM_BF16_VEC4");
+      const auto& norm_caps = encoder.device().capabilities();
+      const auto& norm_hw = encoder.device().hardware_capabilities();
+      const bool bf16_vec4_allowed = (bf16_vec4_env != nullptr && bf16_vec4_env[0] != '\0')
+          ? (std::strcmp(bf16_vec4_env, "0") != 0)
+          : (norm_caps.device_name.find("G16S") != std::string::npos);
+      const bool bf16_aligned =
+          ((params.lhs_offset | params.output_offset) & 7u) == 0u &&
+          (params.lhs_size == 1u || (params.rhs_offset & 7u) == 0u) &&
+          row_length >= 256u && (row_length & 15u) == 0u;
+      const bool bf16_sub_arith =
+          (norm_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+          (norm_caps.subgroup_size == 32u ||
+           norm_caps.subgroup_size_32_admitted_max_wg >= 256u);
+      if (bf16_vec4_allowed && bf16_aligned && bf16_sub_arith) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            norm_caps,
+            true,
+            "FastRmsNormBF16Vec4",
+            "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+            (norm_hw.subgroup_size == 32u ||
+             norm_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (norm_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+        kernel = omarchy::ComputeKernel::FastRmsNormBF16Vec4;
+      }
     }
   }
   encoder.dispatch_compute(
@@ -22687,7 +22717,49 @@ void RoPE::eval_gpu(
             encoder.device().capabilities().device_name);
   const bool half_split =
       half_split_route && (params.flags & 0xau) == 0u;
+  uint32_t rope_dispatch_groups = fuse_norm
+      ? params.count
+      : omarchy::compute_dispatch_group_count(params.count);
   if (fuse_norm) {
+    // Zero-barrier subgroup-per-row fused bf16 q/k RMSNorm + full-width
+    // half-split RoPE for head_dim == 128 (amortizes cos/sin across heads at
+    // time >= 16). Default on G16S for prefill (time >= 16) so decode stays
+    // 0-ULP unchanged; MLX_OMARCHY_ROPE_NORM_SG128=0/1 overrides on any part.
+    const char* sg128_env = omarchy::env_str("MLX_OMARCHY_ROPE_NORM_SG128");
+    const auto& rope_caps = encoder.device().capabilities();
+    const auto& rope_hw = encoder.device().hardware_capabilities();
+    const bool sg128_wanted = (sg128_env != nullptr && sg128_env[0] != '\0')
+        ? (std::strcmp(sg128_env, "0") != 0)
+        : (params.shape[1] >= 16u &&
+           rope_caps.device_name.find("G16S") != std::string::npos);
+    const bool sg128_ok = sg128_wanted &&
+        params.reduce_size == 128u &&
+        (params.flags & 8u) == 0u &&
+        params.dims == 64u &&
+        params.shape[0] > 0u &&
+        ((params.lhs_offset | params.in_strides[0] | params.in_strides[1] |
+          params.aux_offset | params.output_offset | params.out_strides[0] |
+          params.out_strides[1]) & 1u) == 0u &&
+        (rope_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+        (rope_caps.subgroup_size == 32u ||
+         rope_caps.subgroup_size_32_admitted_max_wg >= 128u);
+    if (sg128_ok) {
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          rope_caps,
+          true,
+          "FastRopeNormSg128BF16",
+          "subgroup_size==32||pin32_wg>=128+subgroup_ops_mask[ARITHMETIC]",
+          (rope_hw.subgroup_size == 32u ||
+           rope_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              (rope_hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
+      kernel = omarchy::ComputeKernel::FastRopeNormSg128BF16;
+      const uint32_t sg_work = params.shape[1] >= 16u
+          ? (params.count / params.shape[0])
+          : params.count;
+      rope_dispatch_groups = std::min(
+          (sg_work + 3u) / 4u, omarchy::kMaxComputeGroupCountX);
+    } else {
     // row_length rides reduce_size (== D) and the row count is B*N*T; the
     // shared shape guard keeps the fused kernel's row-reduction order
     // identical to the composed rms_norm the fallback would select.
@@ -22714,7 +22786,7 @@ void RoPE::eval_gpu(
                 : omarchy::ComputeKernel::FastRopeNormAppleBF16)
         : (w128 ? omarchy::ComputeKernel::FastRopeNormBF16W128
                 : omarchy::ComputeKernel::FastRopeNormBF16);
-
+    }
   } else if (direct_bf16) {
     kernel = half_split
         ? (with_freqs ? omarchy::ComputeKernel::FastRopeFreqsHalfSplitBF16
@@ -22738,8 +22810,7 @@ void RoPE::eval_gpu(
       kernel,
       bindings,
       params,
-      fuse_norm ? params.count
-                : omarchy::compute_dispatch_group_count(params.count));
+      rope_dispatch_groups);
   if (kv_direct) {
     omarchy::commit_rope_kv_redirect(out);
   }

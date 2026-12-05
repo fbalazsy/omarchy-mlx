@@ -2063,6 +2063,13 @@ enum class ComputeKernel : uint16_t {
   // vec4-aligned h0/hf offsets; MLX_OMARCHY_GDN_RECUR8=0 keeps recur32.
   // Append-only profile id.
   GatedDeltaPrefillRecur8BF16,
+  // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (shaders/fast_rms_norm_bf16_vec4.comp,
+  // 256 threads, single-pass register cache up to row_length == 8192).
+  FastRmsNormBF16Vec4,
+  // Zero-barrier subgroup-per-row fused bf16 q/k RMSNorm + half-split RoPE
+  // (shaders/fast_rope_norm_sg128_bf16.comp, 128 threads = 4 subgroups, head_dim == 128,
+  // amortizes cos/sin across heads at time >= 16).
+  FastRopeNormSg128BF16,
   Count,
 };
 

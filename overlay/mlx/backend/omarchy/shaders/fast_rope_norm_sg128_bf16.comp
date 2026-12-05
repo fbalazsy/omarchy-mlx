@@ -1,0 +1,217 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Zero-barrier subgroup-per-row fused q/k RMSNorm + full-width half-split RoPE
+// for bf16 head_dim == 128 (dims == 128, half_dims == 64, non-traditional,
+// non-passthrough, even offsets and strides).
+//
+// 128-thread WG = 4 subgroups.
+// - When time >= 16 (prefill): each subgroup owns one (b, t) position and loops
+//   across all heads at that position, computing (cos, sin) ONCE per (b, t) and
+//   reusing them across all 8..32 heads (8x-32x less trig ALU).
+// - When time < 16 (decode / short prompt): each subgroup owns one (b, head, t)
+//   row for maximum head-level parallelism.
+// Zero shared memory, zero barriers, coalesced 256-byte subgroup bursts.
+
+#version 460
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_trig.h"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  uint values[];
+} input_data;
+layout(set = 0, binding = 1, std430) buffer Output {
+  uint values[];
+} output_data;
+layout(set = 0, binding = 2, std430) readonly buffer Offsets {
+  int values[];
+} offset_data;
+layout(set = 0, binding = 4, std430) readonly buffer Weight {
+  uint values[];
+} weight_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float bf16_lo(uint w) {
+  return uintBitsToFloat(w << 16u);
+}
+
+float bf16_hi(uint w) {
+  return uintBitsToFloat(w & 0xffff0000u);
+}
+
+uint bf16_bits(float value) {
+  uint bits = floatBitsToUint(value);
+  return isnan(value)
+      ? ((bits >> 16u) | 0x40u)
+      : ((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+float rope_round(float value) {
+  return uintBitsToFloat(bf16_bits(value) << 16u);
+}
+
+void process_row(
+    uint in_w,
+    uint out_w,
+    uint lane,
+    float eps,
+    bool forward,
+    float wt0,
+    float wt1,
+    float wt2,
+    float wt3,
+    float cos0,
+    float sin0,
+    float cos1,
+    float sin1) {
+  uint iw0 = input_data.values[in_w + lane];
+  uint iw1 = input_data.values[in_w + lane + 32u];
+  precise float x0 = bf16_lo(iw0);
+  precise float x1 = bf16_hi(iw0);
+  precise float x2 = bf16_lo(iw1);
+  precise float x3 = bf16_hi(iw1);
+
+  precise float sq = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+  float row_sum = subgroupAdd(sq);
+  precise float norm = inversesqrt(row_sum / 128.0 + eps);
+
+  precise float wn0 = wt0 * norm;
+  precise float wn1 = wt1 * norm;
+  precise float wn2 = wt2 * norm;
+  precise float wn3 = wt3 * norm;
+
+  float r0 = rope_round(x0 * wn0);
+  float r1 = rope_round(x1 * wn1);
+  float r2 = rope_round(x2 * wn2);
+  float r3 = rope_round(x3 * wn3);
+
+  float o0, o1, o2, o3;
+  if (forward) {
+    o0 = rope_round(r0 * cos0) - rope_round(r2 * sin0);
+    o1 = rope_round(r1 * cos1) - rope_round(r3 * sin1);
+    o2 = rope_round(r0 * sin0) + rope_round(r2 * cos0);
+    o3 = rope_round(r1 * sin1) + rope_round(r3 * cos1);
+  } else {
+    o0 = rope_round(r2 * sin0) + rope_round(r0 * cos0);
+    o1 = rope_round(r3 * sin1) + rope_round(r1 * cos1);
+    o2 = rope_round(r2 * cos0) - rope_round(r0 * sin0);
+    o3 = rope_round(r3 * cos1) - rope_round(r1 * sin1);
+  }
+
+  output_data.values[out_w + lane] = bf16_bits(o0) | (bf16_bits(o1) << 16u);
+  output_data.values[out_w + lane + 32u] = bf16_bits(o2) | (bf16_bits(o3) << 16u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint lane = tid & 31u;
+  uint sg = tid >> 5u;
+
+  uint time = params.shape[1];
+  uint heads = params.shape[0];
+  bool forward = (params.flags & 1u) != 0u;
+  bool head_seq_transpose = (params.flags & 4u) != 0u;
+  float eps = uintBitsToFloat(params.operation);
+
+  uint w_w = params.aux_offset >> 1u;
+  uint ww0 = weight_data.values[w_w + lane];
+  uint ww1 = weight_data.values[w_w + lane + 32u];
+  precise float wt0 = bf16_lo(ww0);
+  precise float wt1 = bf16_hi(ww0);
+  precise float wt2 = bf16_lo(ww1);
+  precise float wt3 = bf16_hi(ww1);
+
+  float inv0 = exp(-float(2u * lane) * params.beta);
+  float inv1 = exp(-float(2u * lane + 1u) * params.beta);
+
+  uint sg_stride = gl_NumWorkGroups.x * 4u;
+  uint sg_idx = gl_WorkGroupID.x * 4u + sg;
+
+  if (time >= 16u) {
+    // Prefill path: each subgroup owns one (b, t) and loops across all heads,
+    // computing cos/sin ONCE per position instead of once per head.
+    uint bt_count = params.count / heads;
+    uint in_s0_w = params.in_strides[0] >> 1u;
+    uint out_s0_w = params.out_strides[0] >> 1u;
+    for (uint bt = sg_idx; bt < bt_count; bt += sg_stride) {
+      uint b = bt / time;
+      uint t = bt - b * time;
+      float offset = float(offset_data.values[params.rhs_offset + b * params.matrix_m]);
+      float position = params.alpha * (float(t) + offset);
+      float cos0 = rope_round(omarchy_trig_cos(position * inv0));
+      float sin0 = rope_round(omarchy_trig_sin(position * inv0));
+      float cos1 = rope_round(omarchy_trig_cos(position * inv1));
+      float sin1 = rope_round(omarchy_trig_sin(position * inv1));
+
+      uint mat0 = b * heads;
+      uint in_base0 = head_seq_transpose
+          ? (b * (time * params.in_strides[1]) + t * params.in_strides[1])
+          : (t * params.in_strides[1] + mat0 * params.in_strides[0]);
+      uint out_base0 = t * params.out_strides[1] + mat0 * params.out_strides[0];
+      uint in_w = (params.lhs_offset + in_base0) >> 1u;
+      uint out_w = (params.output_offset + out_base0) >> 1u;
+
+      for (uint h = 0u; h < heads; ++h) {
+        process_row(
+            in_w, out_w, lane, eps, forward,
+            wt0, wt1, wt2, wt3, cos0, sin0, cos1, sin1);
+        in_w += in_s0_w;
+        out_w += out_s0_w;
+      }
+    }
+  } else {
+    for (uint row = sg_idx; row < params.count; row += sg_stride) {
+      uint mat = row / time;
+      uint t = row - mat * time;
+      uint b = mat / heads;
+      uint head = mat - b * heads;
+
+      uint in_base = head_seq_transpose
+          ? (b * (time * params.in_strides[1]) + t * params.in_strides[1] +
+             head * params.in_strides[0])
+          : (t * params.in_strides[1] + mat * params.in_strides[0]);
+      uint out_row = t * params.out_strides[1] + mat * params.out_strides[0];
+
+      float offset = float(offset_data.values[params.rhs_offset + b * params.matrix_m]);
+      float position = params.alpha * (float(t) + offset);
+      float cos0 = rope_round(omarchy_trig_cos(position * inv0));
+      float sin0 = rope_round(omarchy_trig_sin(position * inv0));
+      float cos1 = rope_round(omarchy_trig_cos(position * inv1));
+      float sin1 = rope_round(omarchy_trig_sin(position * inv1));
+
+      process_row(
+          (params.lhs_offset + in_base) >> 1u,
+          (params.output_offset + out_row) >> 1u,
+          lane, eps, forward,
+          wt0, wt1, wt2, wt3, cos0, sin0, cos1, sin1);
+    }
+  }
+}

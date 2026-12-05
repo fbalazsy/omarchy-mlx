@@ -326,3 +326,127 @@ TEST_CASE("LayerNorm VJP dw matches host math at the upstream shapes") {
             std::to_string(grid.cols));
   }
 }
+
+namespace {
+struct ScopedEnv {
+  std::string name;
+  std::optional<std::string> prev;
+  ScopedEnv(const char* n, const char* val) : name(n) {
+    if (const char* old = std::getenv(n)) {
+      prev = old;
+    }
+    setenv(n, val, 1);
+  }
+  ~ScopedEnv() {
+    if (prev) {
+      setenv(name.c_str(), prev->c_str(), 1);
+    } else {
+      unsetenv(name.c_str());
+    }
+  }
+};
+} // namespace
+
+TEST_CASE("FastRmsNormBF16Vec4 matches scalar FastRmsNormBF16 across prefill widths") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  const int widths[] = {256, 2048, 2560, 4096, 8192, 12288};
+  for (int width : widths) {
+    const int rows = 128;
+    std::vector<float> x_host(static_cast<size_t>(rows) * width);
+    std::vector<float> w_host(width);
+    for (size_t i = 0; i < x_host.size(); ++i) {
+      x_host[i] = std::sin(static_cast<float>(i) * 0.017f) * 1.5f;
+    }
+    for (int i = 0; i < width; ++i) {
+      w_host[i] = 0.75f + 0.25f * std::cos(static_cast<float>(i) * 0.031f);
+    }
+    auto x = astype(array(x_host.data(), {rows, width}, float32), bfloat16, s);
+    auto w = astype(array(w_host.data(), {width}, float32), bfloat16, s);
+    eval({x, w});
+
+    std::vector<float> ref_vec, got_vec, ref_sc, got_sc;
+    {
+      ScopedEnv env("MLX_OMARCHY_NORM_BF16_VEC4", "0");
+      ref_vec = flat(fast::rms_norm(x, w, 1e-6f, s), s);
+      ref_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+    }
+    {
+      ScopedEnv env("MLX_OMARCHY_NORM_BF16_VEC4", "1");
+      got_vec = flat(fast::rms_norm(x, w, 1e-6f, s), s);
+      got_sc = flat(fast::rms_norm(x, std::nullopt, 1e-6f, s), s);
+    }
+    require_close(
+        got_vec,
+        std::vector<double>(ref_vec.begin(), ref_vec.end()),
+        2e-2,
+        "FastRmsNormBF16Vec4 vector weight width=" + std::to_string(width));
+    require_close(
+        got_sc,
+        std::vector<double>(ref_sc.begin(), ref_sc.end()),
+        2e-2,
+        "FastRmsNormBF16Vec4 scalar weight width=" + std::to_string(width));
+  }
+}
+
+TEST_CASE("FastRopeNormSg128BF16 matches baseline fused rope+norm across prefill and decode") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  struct Case {
+    int batch;
+    int heads;
+    int seq;
+    int offset;
+    bool transpose;
+  };
+  const Case cases[] = {
+      {1, 32, 64, 0, false},
+      {1, 8, 64, 128, false},
+      {2, 8, 32, 17, false},
+      {1, 32, 1, 512, false},
+      {1, 32, 64, 0, true},
+  };
+  for (const auto& c : cases) {
+    const int d = 128;
+    const size_t n = static_cast<size_t>(c.batch) * c.heads * c.seq * d;
+    std::vector<float> q_host(n);
+    std::vector<float> w_host(d);
+    for (size_t i = 0; i < n; ++i) {
+      q_host[i] = std::sin(static_cast<float>(i) * 0.013f) * 1.25f;
+    }
+    for (int i = 0; i < d; ++i) {
+      w_host[i] = 0.8f + 0.2f * std::cos(static_cast<float>(i) * 0.07f);
+    }
+    array q = c.transpose
+        ? transpose(
+              astype(array(q_host.data(), {c.batch, c.seq, c.heads, d}, float32), bfloat16, s),
+              {0, 2, 1, 3},
+              s)
+        : astype(array(q_host.data(), {c.batch, c.heads, c.seq, d}, float32), bfloat16, s);
+    auto w = astype(array(w_host.data(), {d}, float32), bfloat16, s);
+    eval({q, w});
+
+    std::vector<float> ref, got;
+    {
+      ScopedEnv env("MLX_OMARCHY_ROPE_NORM_SG128", "0");
+      auto rn = fast::rms_norm(q, w, 1e-6f, s);
+      ref = flat(fast::rope(rn, d, false, 1e6f, 1.0f, c.offset, std::nullopt, s), s);
+    }
+    {
+      ScopedEnv env("MLX_OMARCHY_ROPE_NORM_SG128", "1");
+      auto rn = fast::rms_norm(q, w, 1e-6f, s);
+      got = flat(fast::rope(rn, d, false, 1e6f, 1.0f, c.offset, std::nullopt, s), s);
+    }
+    require_close(
+        got,
+        std::vector<double>(ref.begin(), ref.end()),
+        2e-2,
+        "FastRopeNormSg128BF16 B=" + std::to_string(c.batch) + " H=" +
+            std::to_string(c.heads) + " T=" + std::to_string(c.seq) +
+            " tr=" + std::to_string(c.transpose));
+  }
+}

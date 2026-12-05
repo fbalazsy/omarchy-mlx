@@ -930,6 +930,8 @@
 #include "fft_stage_f32.h"
 #include "fast_rms_norm_f32.h"
 #include "fast_rms_norm_f32_vec4.h"
+#include "fast_rms_norm_bf16_vec4.h"
+#include "fast_rope_norm_sg128_bf16.h"
 #include "fast_rms_norm_f32_sg128.h"
 #include "ergo_moe_inv_rms_bf16.h"
 #include "ergo_moe_inv_rms_f16.h"
@@ -1683,6 +1685,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_f32, fast_rms_norm_f32_size};
     case ComputeKernel::FastRmsNormF32Vec4:
       return {fast_rms_norm_f32_vec4, fast_rms_norm_f32_vec4_size};
+    case ComputeKernel::FastRmsNormBF16Vec4:
+      return {fast_rms_norm_bf16_vec4, fast_rms_norm_bf16_vec4_size};
+    case ComputeKernel::FastRopeNormSg128BF16:
+      return {fast_rope_norm_sg128_bf16, fast_rope_norm_sg128_bf16_size};
     case ComputeKernel::FastRmsNormF32Sg128:
       return {fast_rms_norm_f32_sg128, fast_rms_norm_f32_sg128_size};
     case ComputeKernel::FastRmsNormF16:
@@ -3868,6 +3874,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::BonsaiQmvWideSubgroupF16R5:
     case ComputeKernel::FastRopeNormBF16W128:
     case ComputeKernel::FastRopeNormAppleBF16W128:
+    case ComputeKernel::FastRopeNormSg128BF16:
     // Decode-split SDPA phase kernels (sdpa_decode_split_p*.comp): a
     // 128-lane workgroup whose merge math hardcodes four subgroups
     // (s_part[sg], s_part[sg + 4u], i < 4 reduction loops). DEC-45 does
@@ -4108,6 +4115,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2R4S8F16:
     case ComputeKernel::GatherQmmFp4W2R4S8BF16:
     case ComputeKernel::FastRmsNormF32Vec4:
+    case ComputeKernel::FastRmsNormBF16Vec4:
     case ComputeKernel::GatherQmmNvfp4W2R4S8BF16:
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
     case ComputeKernel::QmmVecQ4Batch2W2S8BF16:
